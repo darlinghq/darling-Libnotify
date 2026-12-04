@@ -28,6 +28,7 @@
 
 #include <sys/cdefs.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <mach/message.h>
 #include <os/base.h>
 #include <Availability.h>
