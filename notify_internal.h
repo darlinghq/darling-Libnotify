@@ -24,7 +24,6 @@
 #include <os/atomic_private.h>
 #include <os/crashlog_private.h>
 #include <os/lock.h>
-#include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <stdint.h>
 #include <TargetConditionals.h>
@@ -108,22 +107,28 @@ struct notify_globals_s
 
 	notify_state_t self_state;
 
+#ifndef NOTIFY_CLIENT_NO_DISPATCH
 	dispatch_once_t notify_server_port_once;
+#endif
 	mach_port_t notify_server_port;
 	mach_port_t saved_server_port;
 
 	mach_port_t notify_common_port;
 	int notify_common_token;
+#ifndef NOTIFY_CLIENT_NO_DISPATCH
 	dispatch_source_t notify_dispatch_source;
 	dispatch_source_t server_proc_source;
 
 	dispatch_once_t internal_once;
+#endif
 	table_n_t registration_table;
 	table_t name_node_table;
 	atomic_uint_fast32_t token_id;
 
+#ifndef NOTIFY_CLIENT_NO_DISPATCH
 	dispatch_once_t make_background_send_queue_once;
 	dispatch_queue_t background_send_queue;
+#endif
 
 	/* file descriptor list */
 	uint32_t fd_count;

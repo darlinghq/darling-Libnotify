@@ -191,6 +191,7 @@ ns(_delete)(struct ns() *t, ckey_t key)
 	}
 }
 
+#ifdef __BLOCKS__
 void
 ns(_foreach)(struct ns() *t, bool (^handler)(void *))
 {
@@ -200,6 +201,7 @@ ns(_foreach)(struct ns() *t, bool (^handler)(void *))
 		}
 	}
 }
+#endif
 
 #undef ns
 #undef key_t
