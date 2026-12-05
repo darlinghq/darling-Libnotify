@@ -48,10 +48,15 @@
 #include <os/variant_private.h>
 #include <TargetConditionals.h>
 #include <AvailabilityMacros.h>
+#ifndef DARLING_NO_LIBDISPATCH
 #include <Block.h>
 #include <dispatch/dispatch.h>
 #include <dispatch/private.h>
 #include <xpc/private.h>
+#endif
+#ifdef DARLING_NO_LIBDISPATCH
+#include <sys/fileport.h>
+#endif
 #include <_simple.h>
 
 #include <mach-o/dyld_priv.h> // _dyld_is_memory_immutable
@@ -194,8 +199,10 @@ typedef struct __registration_node_s
 	int fd;
 	int signal_or_xtra_mp;
 	mach_port_t mp;
+#ifndef NOTIFY_CLIENT_NO_DISPATCH
 	dispatch_queue_t queue;
 	notify_handler_t block;
+#endif
 
 	/* client_id is the value returned from notifyd for registrations using IPC version 0 */
 	uint32_t client_id;
@@ -214,9 +221,13 @@ typedef struct __registration_node_s
 
 
 /* FORWARD */
+#ifndef NOTIFY_CLIENT_NO_DISPATCH
 static void _notify_lib_server_restart_handler(void *ctxt);
+#endif
 static void notify_retain_mach_port(notify_globals_t globals, mach_port_t mp, int flags);
+#ifndef NOTIFY_CLIENT_NO_DISPATCH
 static void _notify_dispatch_handle(void *context);
+#endif
 static void registration_node_release(registration_node_t *r);
 static void registration_node_release_locked(notify_globals_t globals, registration_node_t *r);
 static void notify_release_file_descriptor_locked(notify_globals_t globals, int fd);
@@ -716,11 +727,13 @@ registration_node_free_locked(notify_globals_t globals, registration_node_t *r)
 	}
 	free(r->path);
 
+#ifndef NOTIFY_CLIENT_NO_DISPATCH
 	if (r->block != NULL) dispatch_async_f(r->queue, r->block, (dispatch_function_t)_Block_release);
 	r->block = NULL;
 
 	if (r->queue != NULL) dispatch_release(r->queue);
 	r->queue = NULL;
+#endif
 
 	free(r);
 
@@ -878,7 +891,11 @@ shm_detach(void)
 static uint32_t
 _notify_lib_init_locked(notify_globals_t globals, uint32_t event)
 {
+#ifdef NOTIFY_CLIENT_NO_DISPATCH
+	kern_return_t kstatus;
+#else
 	__block kern_return_t kstatus;
+#endif
 	uint32_t status;
 
 	/* notifyd sets NOTIFY_OPT_DISABLE to avoid re-entrancy issues */
@@ -890,9 +907,17 @@ _notify_lib_init_locked(notify_globals_t globals, uint32_t event)
 	
 	/* Look up the notifyd server port just once. */
 	kstatus = KERN_SUCCESS;
+#ifdef NOTIFY_CLIENT_NO_DISPATCH
+	/* the global lock is held, which is what dispatch_once is for in the other slices */
+	if (!MACH_PORT_VALID(globals->notify_server_port))
+	{
+		kstatus = bootstrap_look_up2(bootstrap_port, NOTIFY_SERVICE_NAME, &globals->notify_server_port, 0, BOOTSTRAP_PRIVILEGED_SERVER);
+	}
+#else
 	dispatch_once(&globals->notify_server_port_once, ^{
 		kstatus = bootstrap_look_up2(bootstrap_port, NOTIFY_SERVICE_NAME, &globals->notify_server_port, 0, BOOTSTRAP_PRIVILEGED_SERVER);
 	});
+#endif
 
 	if ((kstatus != KERN_SUCCESS) || !(MACH_PORT_VALID(globals->notify_server_port)))
 	{
@@ -904,9 +929,11 @@ _notify_lib_init_locked(notify_globals_t globals, uint32_t event)
 	 * a shared port for all registrations (NOTIFY_OPT_DISPATCH), and to watch for notifyd
 	 * exiting / restarting (NOTIFY_OPT_REGEN).
 	 */
+#ifndef NOTIFY_CLIENT_NO_DISPATCH
 	if (_dispatch_is_multithreaded()) {
 		os_atomic_or(&globals->client_opts, NOTIFY_OPT_DISPATCH | NOTIFY_OPT_REGEN, relaxed);
 	}
+#endif
 
 	/*
 	 * Look up the server's PID and supported IPC version on the first call,
@@ -947,6 +974,7 @@ _notify_lib_init_locked(notify_globals_t globals, uint32_t event)
 			return NOTIFY_STATUS_NO_REGEN_NEEDED;
 		}
 
+#ifndef NOTIFY_CLIENT_NO_DISPATCH
 		if (globals->server_proc_source != NULL)
 		{
 			dispatch_source_cancel(globals->server_proc_source);
@@ -962,9 +990,11 @@ _notify_lib_init_locked(notify_globals_t globals, uint32_t event)
 			}
 			globals->notify_common_port = MACH_PORT_NULL;
 		}
+#endif
 	}
 
 
+#ifndef NOTIFY_CLIENT_NO_DISPATCH
 	/*
 	 * Create a source (DISPATCH_SOURCE_TYPE_PROC) to invoke _notify_lib_regenerate if notifyd restarts.
 	 * Available in IPC version 2.
@@ -1011,6 +1041,7 @@ _notify_lib_init_locked(notify_globals_t globals, uint32_t event)
 		dispatch_resume(globals->notify_dispatch_source);
 	}
 
+#endif /* !NOTIFY_CLIENT_NO_DISPATCH */
 	return NOTIFY_STATUS_OK;
 }
 
@@ -1039,8 +1070,11 @@ _notify_fork_child(void)
 	 * Also disable notify in the forked child of a multi-threaded parent that
 	 * used dispatch, since notify will use dispatch, and that will blow up.
 	 */
-	if (globals->notify_server_port != MACH_PORT_NULL ||
-		_dispatch_is_fork_of_multithreaded_parent())
+	if (globals->notify_server_port != MACH_PORT_NULL
+#ifndef NOTIFY_CLIENT_NO_DISPATCH
+		|| _dispatch_is_fork_of_multithreaded_parent()
+#endif
+		)
 	{
 		os_atomic_store(&globals->client_opts, NOTIFY_OPT_DISABLE, relaxed);
 	}
@@ -1328,12 +1362,14 @@ _notify_lib_regenerate_locked(notify_globals_t globals)
 		return NOTIFY_STATUS_OK;
 	}
 
+#ifndef NOTIFY_CLIENT_NO_DISPATCH
 	if (result == NOTIFY_STATUS_OK) {
 		_nc_table_foreach_n(&globals->registration_table, ^bool(void *reg) {
 			_notify_lib_regenerate_registration(reg);
 			return true;
 		});
 	}
+#endif
 
 	return result;
 }
@@ -1342,6 +1378,7 @@ _notify_lib_regenerate_locked(notify_globals_t globals)
  * Invoked when server has died.
  * Regenerates all registrations and state.
  */
+#ifndef NOTIFY_CLIENT_NO_DISPATCH
 static void
 _notify_lib_server_restart_handler(void *ctxt __unused)
 {
@@ -1354,6 +1391,7 @@ _notify_lib_server_restart_handler(void *ctxt __unused)
 	return;
 }
 
+#endif /* !NOTIFY_CLIENT_NO_DISPATCH */
 /*
  * Get the up to date shm_base if the server PID (shared memory slot 0)
  * has changed.
@@ -1652,6 +1690,10 @@ notify_set_options(uint32_t opts)
 		return;
 	}
 
+#ifdef NOTIFY_CLIENT_NO_DISPATCH
+	/* there is no libdispatch to share a port or watch notifyd with */
+	opts &= ~(NOTIFY_OPT_DISPATCH | NOTIFY_OPT_REGEN);
+#endif
 	os_atomic_or(&globals->client_opts, opts, relaxed);
 
 	/* call _notify_lib_init to create ports / dispatch sources as required */
@@ -1665,6 +1707,10 @@ notify_set_options(uint32_t opts)
 static bool
 should_claim_root_access(void)
 {
+#ifdef NOTIFY_CLIENT_NO_DISPATCH
+	/* entitlements are an XPC feature */
+	return false;
+#else
 	static dispatch_once_t once;
 	static bool has_root_entitlement;
 	dispatch_once(&once, ^{
@@ -1673,6 +1719,7 @@ should_claim_root_access(void)
 		if (entitlement) xpc_release(entitlement);
 	});
 	return has_root_entitlement;
+#endif
 }
 
 /*
@@ -1873,6 +1920,7 @@ notify_post(const char *name)
 
 
 
+#ifndef NOTIFY_CLIENT_NO_DISPATCH
 static void
 _notify_dispatch_local_notification(registration_node_t *r)
 {
@@ -2124,6 +2172,7 @@ notify_register_mux_fd(const char *name, int *out_token, int rfd, int wfd)
 	return NOTIFY_STATUS_OK;
 }
 
+#endif /* !NOTIFY_CLIENT_NO_DISPATCH */
 uint32_t
 notify_register_check(const char *name, int *out_token)
 {
@@ -2529,6 +2578,7 @@ notify_register_signal(const char *name, int sig, int *out_token)
 		return NOTIFY_STATUS_OK;
 	}
 
+#ifndef NOTIFY_CLIENT_NO_DISPATCH
 	if (client_opts(globals) & NOTIFY_OPT_DISPATCH)
 	{
 		status = notify_register_dispatch(name, out_token, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^(int unused){ kill(getpid(), sig); });
@@ -2542,6 +2592,7 @@ notify_register_signal(const char *name, int sig, int *out_token)
 #endif
 		return status;
 	}
+#endif /* !NOTIFY_CLIENT_NO_DISPATCH */
 
 	if (globals->notify_server_port == MACH_PORT_NULL)
 	{
@@ -2962,6 +3013,7 @@ notify_register_coalesced_registration(const char *name, int flags, int *out_tok
 	return NOTIFY_STATUS_OK;
 }
 
+#ifndef NOTIFY_CLIENT_NO_DISPATCH
 static void notify_mach_port(int token, mach_port_t port, notify_globals_t globals) {
 	mach_msg_empty_send_t msg;
 	kern_return_t kstatus;
@@ -3066,6 +3118,7 @@ notify_register_mach_port_via_dispatch(const char *name, mach_port_name_t *notif
 	return return_status;
 }
 
+#endif /* !NOTIFY_CLIENT_NO_DISPATCH */
 /*
  * Port ownership rules:
  * - notify common port is a pure receive right, with no send rights in our space
@@ -3126,6 +3179,7 @@ notify_register_mach_port(const char *name, mach_port_name_t *notify_port, int f
 #endif
 		return notify_register_mach_port_self(name, notify_port, flags, out_token, globals);
 	}
+#ifndef NOTIFY_CLIENT_NO_DISPATCH
 	else if ((client_opts(globals) & NOTIFY_OPT_DISPATCH) && ((flags & NOTIFY_NO_DISPATCH) == 0))
 	{
 #ifdef DEBUG
@@ -3133,6 +3187,7 @@ notify_register_mach_port(const char *name, mach_port_name_t *notify_port, int f
 #endif
 		return notify_register_mach_port_via_dispatch(name, notify_port, flags, out_token, globals);
 	}
+#endif /* !NOTIFY_CLIENT_NO_DISPATCH */
 	else
 	{
 #ifdef DEBUG
@@ -3280,6 +3335,7 @@ notify_register_file_descriptor(const char *name, int *notify_fd, int flags, int
 		return NOTIFY_STATUS_OK;
 	}
 
+#ifndef NOTIFY_CLIENT_NO_DISPATCH
 	if (client_opts(globals) & NOTIFY_OPT_DISPATCH)
 	{
 		/*
@@ -3313,6 +3369,7 @@ notify_register_file_descriptor(const char *name, int *notify_fd, int flags, int
 		return NOTIFY_STATUS_OK;
 	}
 
+#endif /* !NOTIFY_CLIENT_NO_DISPATCH */
 	if (globals->notify_server_port == MACH_PORT_NULL)
 	{
 		status = _notify_lib_init(globals, EVENT_INIT);
@@ -4208,10 +4265,12 @@ notify_resume(int token)
 		r->flags &= ~(NOTIFY_FLAG_SUSPENDED | NOTIFY_FLAG_DEFERRED_POST);
 		mutex_unlock(r->name_node->name, &r->name_node->lock, __func__, __LINE__);
 
+#ifndef NOTIFY_CLIENT_NO_DISPATCH
 		if (deferred_post)
 		{
 			_notify_dispatch_local_notification(r);
 		}
+#endif
 
 	} else {
 		mutex_unlock(r->name_node->name, &r->name_node->lock, __func__, __LINE__);

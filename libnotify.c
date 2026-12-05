@@ -36,7 +36,6 @@
 #include <mach/mach_time.h>
 #include <errno.h>
 #include <os/lock_private.h>
-#include <dispatch/dispatch.h>
 #include <string.h>
 
 #include "libnotify.h"
@@ -499,6 +498,7 @@ _internal_send(notify_state_t *ns, client_t *c,
 			return _internal_send_port(ns, c, port_data, c->deliver.port);
 		}
 
+#ifndef NOTIFY_CLIENT_NO_DISPATCH
 		case NOTIFY_TYPE_XPC_EVENT:
 		{
 			xpc_object_t payload = xpc_dictionary_create(NULL, NULL, 0);
@@ -521,6 +521,7 @@ _internal_send(notify_state_t *ns, client_t *c,
 			return NOTIFY_STATUS_OK;
 		}
 
+#endif /* !NOTIFY_CLIENT_NO_DISPATCH */
 		case NOTIFY_TYPE_COMMON_PORT:
 		{
 			if (!proc_data || !proc_data->common_port_data)
@@ -1046,6 +1047,7 @@ _notify_lib_register_plain(notify_state_t *ns, const char *name, pid_t pid, int 
 	return NOTIFY_STATUS_OK;
 }
 
+#ifndef NOTIFY_CLIENT_NO_DISPATCH
 /*
  * Register for an XPC event notification
  */
@@ -1076,6 +1078,8 @@ _notify_lib_register_xpc_event(notify_state_t *ns, const char *name, pid_t pid, 
 	_notify_state_unlock(&ns->lock);
 	return NOTIFY_STATUS_OK;
 }
+
+#endif /* !NOTIFY_CLIENT_NO_DISPATCH */
 
 /*
  * Register for notification on the common port.

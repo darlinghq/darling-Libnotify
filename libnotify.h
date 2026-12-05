@@ -28,9 +28,20 @@
 #include <sys/queue.h>
 #include <pthread.h>
 #include <mach/mach.h>
+#include "table.h"
+
+/*
+ * Without libdispatch, Blocks and XPC (the ppc slice, see DARLING_NO_LIBDISPATCH), the client library runs the
+ * way a process that never uses dispatch does: every registration goes to notifyd by itself and notifications
+ * are delivered by port, file descriptor or signal; there are no dispatch queues, no shared port and no watching
+ * of notifyd's restarts.
+ */
+#ifdef DARLING_NO_LIBDISPATCH
+#define NOTIFY_CLIENT_NO_DISPATCH 1
+#else
 #include <dispatch/dispatch.h>
 #include <xpc/private.h>
-#include "table.h"
+#endif
 
 #include <TargetConditionals.h>
 
@@ -179,7 +190,9 @@ typedef struct
 typedef struct
 {
 	LIST_HEAD(, client_s) clients;
+#ifndef NOTIFY_CLIENT_NO_DISPATCH
 	dispatch_source_t src;
+#endif
 	uint32_t pid;
 	uint32_t flags;
 	port_data_t *common_port_data;
@@ -202,7 +215,9 @@ typedef struct
 	table_n_t proc_table;
 	table_64_t event_table;
 	name_info_t **controlled_name;
+#ifndef NOTIFY_CLIENT_NO_DISPATCH
 	xpc_event_publisher_t event_publisher;
+#endif
 	uint32_t flags;
 	uint32_t controlled_name_count;
 	os_unfair_lock lock;
@@ -229,7 +244,9 @@ uint32_t _notify_lib_register_plain(notify_state_t *ns, const char *name, pid_t 
 uint32_t _notify_lib_register_signal(notify_state_t *ns, const char *name, pid_t pid, int token, uint32_t sig, uint32_t uid, uint32_t gid, uint64_t *out_nid);
 uint32_t _notify_lib_register_mach_port(notify_state_t *ns, const char *name, pid_t pid, int token, mach_port_t port, uint32_t uid, uint32_t gid, uint64_t *out_nid);
 uint32_t _notify_lib_register_file_descriptor(notify_state_t *ns, const char *name, pid_t pid, int token, int fd, uint32_t uid, uint32_t gid, uint64_t *out_nid);
+#ifndef NOTIFY_CLIENT_NO_DISPATCH
 uint32_t _notify_lib_register_xpc_event(notify_state_t *ns, const char *name, pid_t pid, int token, uint64_t event_token, uid_t uid, gid_t gid, uint64_t *out_nid);
+#endif
 uint32_t _notify_lib_register_common_port(notify_state_t *ns, const char *name, pid_t pid, int token, uid_t uid, gid_t gid, uint64_t *out_nid);
 
 uint32_t _notify_lib_set_owner(notify_state_t *ns, const char *name, uint32_t uid, uint32_t gid);
