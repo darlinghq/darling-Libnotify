@@ -5,7 +5,13 @@ add_compile_definitions(
 	MACH_NOTIFY_SEND_POSSIBLE_EXPECTED=1
 )
 
+# ppc tasks reach notifyd too: their requests have the data in their byte order, which the server stubs convert as
+# the NDR record of the message tells
+if (DARLING_PPC)
+	set(MIG_CHECK_NDR 1)
+endif ()
 mig(notify_ipc.defs)
+unset(MIG_CHECK_NDR)
 mig(notify.defs)
 
 include_directories(${CMAKE_CURRENT_BINARY_DIR})
