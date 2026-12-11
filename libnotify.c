@@ -37,11 +37,14 @@
 #include <errno.h>
 #include <os/lock_private.h>
 #include <string.h>
+#include <os/collections.h>
+#include <xpc/private.h>
+#include <os/log_simple_private.h>
+#include <os/reason_private.h>
 
 #include "libnotify.h"
 #include "notify.h"
 #include "notify_internal.h"
-
 
 #pragma mark -
 const char *
@@ -120,6 +123,34 @@ _notify_shm_id(void)
 #endif
 }
 
+static const uint32_t LAUNCHD_PID = 1;
+
+// do this so we don't have to link against libtrace
+__printflike(1, 2)
+void
+_simulate_crash(char *fmt, ...)
+{
+	char *desc = NULL;
+	va_list ap;
+	int len;
+
+	if (getpid() == LAUNCHD_PID) {
+		return;
+	}
+
+	va_start(ap, fmt);
+	len = vasprintf(&desc, fmt, ap);
+	va_end(ap);
+
+	if (desc == NULL) {
+		return;
+	}
+
+	os_fault_with_payload(OS_REASON_LIBSYSTEM, OS_REASON_LIBSYSTEM_CODE_FAULT,
+			desc, len + 1, desc, 0);
+	free(desc);
+}
+
 inline uint64_t
 make_client_id(pid_t pid, int token)
 {
@@ -144,7 +175,7 @@ _notify_lib_notify_state_init(notify_state_t * ns, uint32_t flags)
 	_nc_table_init_64(&ns->client_table, offsetof(client_t, cid.hash_key));
 	_nc_table_init_n(&ns->port_table, offsetof(port_data_t, port));
 	_nc_table_init_n(&ns->proc_table, offsetof(proc_data_t, pid));
-	_nc_table_init_64(&ns->event_table, offsetof(event_data_t, event_token));
+	os_map_init(&ns->event_table, NULL);
 }
 
 // We only need to lock in the client
@@ -192,7 +223,7 @@ _internal_client_new(notify_state_t *ns, pid_t pid, int token, name_info_t *n)
 static void
 _internal_client_release(notify_state_t *ns, client_t *c)
 {
-	_nc_table_delete_64(&ns->client_table, c->cid.hash_key);
+	_nc_table_delete_64(&ns->client_table, c->cid.hash_key, &c->cid.hash_key);
 
 	if (notify_is_type(c->state_and_type, NOTIFY_TYPE_FILE)) {
 		if (c->deliver.fd >= 0) close(c->deliver.fd);
@@ -512,9 +543,24 @@ _internal_send(notify_state_t *ns, client_t *c,
 			int rc = xpc_event_publisher_fire_noboost(ns->event_publisher, c->deliver.event_token, payload);
 			xpc_release(payload);
 			if (rc != 0) {
-				return NOTIFY_STATUS_TOKEN_FIRE_FAILED;
+				if (rc == ENOBUFS) {
+					if (!c->simulated_crash) {
+						c->simulated_crash = true;
+
+						event_name_t service_name;
+						if (xpc_get_service_identifier_for_token(c->deliver.event_token, service_name)) {
+							simulate_crash("BUG IN CLIENT OF NOTIFYD: %s has not dequeued the last %d messages", service_name, INFLIGHT_XPC_EVENT_SOFT_LIMIT);
+						}
+					}
+
+					c->state_and_type |= NOTIFY_CLIENT_STATE_THROTTLED;
+					return NOTIFY_STATUS_TOKEN_BACKPRESSURE;
+				} else {
+					return NOTIFY_STATUS_TOKEN_FIRE_FAILED;
+				}
 			}
 
+			c->state_and_type &= ~NOTIFY_CLIENT_STATE_THROTTLED;
 			c->state_and_type &= ~NOTIFY_CLIENT_STATE_PENDING;
 			c->state_and_type &= ~NOTIFY_CLIENT_STATE_TIMEOUT;
 
@@ -631,8 +677,9 @@ _internal_release_name_info(notify_state_t *ns, name_info_t *n)
 	if (n->refcount == 0)
 	{
 		_internal_remove_controlled_name(ns, n);
-		_nc_table_delete(&ns->name_table, n->name);
-		_nc_table_delete_64(&ns->name_id_table, n->name_id);
+		_nc_table_delete(&ns->name_table, n->name, &n->name);
+		n->name = NULL;
+		_nc_table_delete_64(&ns->name_id_table, n->name_id, &n->name_id);
 		free(n);
 		ns->stat_name_free++;
 	}
