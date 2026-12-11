@@ -35,6 +35,7 @@
 #include <pthread.h>
 #include <pwd.h>
 #include <sys/fcntl.h>
+#include <sys/fileport.h>
 #include <dispatch/private.h>
 #include <assert.h>
 #include "notify.h"
@@ -47,8 +48,30 @@
 #ifdef DARLING
 #include <errno.h>
 #endif
+#include <os/reason_private.h>
 
+static void proc_add_client(proc_data_t *pdata, client_t *c, pid_t pid);
 static inline void proc_cancel(proc_data_t *pdata);
+
+static uint32_t _notify_internal_register_common_port
+(
+	caddr_t name,
+	int token,
+	audit_token_t audit
+);
+static uint32_t _notify_internal_register_signal_2
+(
+	caddr_t name,
+	int token,
+	int sig,
+	audit_token_t audit
+);
+static uint32_t _notify_internal_register_plain_2
+(
+	caddr_t name,
+	int token,
+	audit_token_t audit
+);
 
 static void
 port_arm_mach_notifications(mach_port_t port)
@@ -69,20 +92,26 @@ port_arm_mach_notifications(mach_port_t port)
 }
 
 static void
+_port_free(notify_state_t *ns, port_data_t *pdata)
+{
+	if (!LIST_EMPTY(&pdata->clients)) {
+		NOTIFY_INTERNAL_CRASH(0, "port_proc still had clients");
+	}
+
+	_nc_table_delete_n(&ns->port_table, pdata->port, &pdata->port);
+	mach_port_deallocate(mach_task_self(), pdata->port);
+
+	ns->stat_portproc_free++;
+	free(pdata);
+}
+
+static void
 port_free(void *_pp)
 {
 	notify_state_t *ns = &global.notify_state;
 	port_data_t *pdata = _pp;
 
-	if (!LIST_EMPTY(&pdata->clients)) {
-		NOTIFY_INTERNAL_CRASH(0, "port_proc still had clients");
-	}
-
-	_nc_table_delete_n(&ns->port_table, pdata->port);
-	mach_port_deallocate(mach_task_self(), pdata->port);
-
-	ns->stat_portproc_free++;
-	free(pdata);
+	_port_free(ns, pdata);
 }
 
 // This should be called either when the process cleans up, or when the process
@@ -113,7 +142,7 @@ proc_free(void *_pp)
 		NOTIFY_INTERNAL_CRASH(0, "port_proc still had clients");
 	}
 
-	_nc_table_delete_n(&ns->proc_table, pdata->pid);
+	_nc_table_delete_n(&ns->proc_table, pdata->pid, &pdata->pid);
 
 	ns->stat_portproc_free++;
 
@@ -133,13 +162,16 @@ proc_event(void *_pp)
 	proc_cancel(pdata);
 }
 
-static proc_data_t *
-proc_create(notify_state_t *ns, client_t *c, pid_t pid)
+/// Allocate `proc_data` without dispatch dependency.
+///
+/// Used by proc_create() and exposed for testing.
+///
+/// > Note:
+/// > 1. Does NOT insert client into pdata->clients - caller must do that.
+/// > 2. Does NOT set up dispatch source - caller must do that for production use.
+NOTIFY_TESTSTATIC proc_data_t *
+_proc_data_alloc(notify_state_t *ns, pid_t pid)
 {
-	dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, pid,
-			DISPATCH_PROC_EXIT, global.workloop);
-	dispatch_source_set_event_handler_f(src, proc_event);
-
 	proc_data_t *pdata = malloc(sizeof(proc_data_t));
 
 	if (pdata == NULL) {
@@ -151,13 +183,29 @@ proc_create(notify_state_t *ns, client_t *c, pid_t pid)
 	ns->stat_portproc_alloc++;
 
 	LIST_INIT(&pdata->clients);
-	pdata->src = src;
+	pdata->src = NULL;  // Caller sets dispatch source if needed
 	pdata->flags = PORT_PROC_FLAGS_NONE;
 	pdata->pid = (uint32_t)pid;
 	pdata->common_port_data = NULL;
+	pdata->registration_count = 0;
+	pdata->registration_limit_exceeded = false;
 	_nc_table_insert_n(&ns->proc_table, &pdata->pid);
-	if(c) {
-		LIST_INSERT_HEAD(&pdata->clients, c, client_pid_entry);
+
+	return pdata;
+}
+
+static proc_data_t *
+proc_create(notify_state_t *ns, client_t *c, pid_t pid)
+{
+	dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, pid,
+			DISPATCH_PROC_EXIT, global.workloop);
+	dispatch_source_set_event_handler_f(src, proc_event);
+
+	proc_data_t *pdata = _proc_data_alloc(ns, pid);
+	pdata->src = src;
+
+	if (c) {
+		proc_add_client(pdata, c, pid);
 	}
 
 	dispatch_set_context(src, pdata);
@@ -199,8 +247,14 @@ port_create(notify_state_t *ns, client_t *c, mach_port_t port)
 	return true;
 }
 
-static port_data_t *
-common_port_create(notify_state_t *ns, mach_port_t port)
+/// Allocate common port data without Mach dependency.
+///
+/// Used by common_port_create() and exposed for testing.
+///
+/// - Parameters:
+///   - port: Pass MACH_PORT_NULL to avoid inserting into port_table.
+NOTIFY_TESTSTATIC port_data_t *
+_common_port_data_alloc(notify_state_t *ns, mach_port_t port)
 {
 	port_data_t *pdata = calloc(1, sizeof(port_data_t));
 
@@ -215,7 +269,23 @@ common_port_create(notify_state_t *ns, mach_port_t port)
 	LIST_INIT(&pdata->clients);
 	pdata->port = port;
 	pdata->flags = NOTIFY_PORT_FLAG_COMMON;
-	_nc_table_insert_n(&ns->port_table, &pdata->port);
+
+	// Only insert into port_table if we have a valid port
+	// (allows testing with MACH_PORT_NULL)
+	if (port != MACH_PORT_NULL) {
+		_nc_table_insert_n(&ns->port_table, &pdata->port);
+	}
+
+	return pdata;
+}
+
+static port_data_t *
+common_port_create(notify_state_t *ns, mach_port_t port)
+{
+	port_data_t *pdata;
+
+	os_assert(port);
+	pdata = _common_port_data_alloc(ns, port);
 
 	/* arming SEND_POSSIBLE must be done before we attempt any send */
 	port_arm_mach_notifications(port);
@@ -228,7 +298,7 @@ proc_register(notify_state_t *ns, client_t *c, pid_t pid)
 {
 	proc_data_t *pdata = _nc_table_find_n(&ns->proc_table, pid);
 	if (pdata && c) {
-		LIST_INSERT_HEAD(&pdata->clients, c, client_pid_entry);
+		proc_add_client(pdata, c, pid);
 	}
 	return pdata;
 }
@@ -237,6 +307,36 @@ static void proc_add_client(proc_data_t *pdata,client_t *c, pid_t pid)
 {
 	if (pdata && c) {
 		LIST_INSERT_HEAD(&pdata->clients, c, client_pid_entry);
+		pdata->registration_count++;
+
+		// Kill the client who registers too many (cleanup happens via proc_cancel on exit)
+		if (pdata->registration_count >= NOTIFY_MAX_REGISTRATIONS_PER_CLIENT) {
+			if (!pdata->registration_limit_exceeded) {
+				pdata->registration_limit_exceeded = true;
+
+				// Get notification type string
+				uint32_t type = notify_get_type(c->state_and_type);
+				const char *type_str = notify_type_name(type);
+
+				log_message(ASL_LEVEL_ERR,
+					"Process %d exceeded registration limit (%u), terminating. "
+					"Last registration was for name %s as %s\n",
+					pid, NOTIFY_MAX_REGISTRATIONS_PER_CLIENT,
+					c->name_info->name, type_str);
+
+				char reason_string[256];
+				snprintf(reason_string, sizeof(reason_string),
+						 "BUG IN CLIENT OF NOTIFYD: exceeded registration limit. "
+						 "Last registration was for name %s as %s",
+						 c->name_info->name, type_str);
+
+				terminate_with_reason(pid,
+					OS_REASON_LIBSYSTEM,
+					OS_REASON_LIBSYSTEM_CODE_FAULT,
+					reason_string,
+					OS_REASON_FLAG_NO_CRASHED_TID);
+			}
+		}
 	}
 }
 
@@ -296,12 +396,13 @@ do_mach_notify_send_possible(mach_port_t notify, mach_port_name_t port)
 }
 
 
-static void
-port_proc_cancel_client(client_t *c)
+/// Impl of `port_proc_cancel_client`. Inject `global` for testability.
+NOTIFY_TESTSTATIC void
+_port_proc_cancel_client(struct global_s *g, client_t *c)
 {
 	name_info_t *n;
 
-	call_statistics.cleanup++;
+	g->call_stats->cleanup++;
 
 	if (c->service_index != 0)
 	{
@@ -314,7 +415,7 @@ port_proc_cancel_client(client_t *c)
 
 	if (notify_is_type(c->state_and_type, NOTIFY_TYPE_MEMORY))
 	{
-		global.shared_memory_refcount[n->slot]--;
+		g->shared_memory_refcount[n->slot]--;
 	}
 	else if (notify_is_type(c->state_and_type, NOTIFY_TYPE_PORT) || notify_is_type(c->state_and_type, NOTIFY_TYPE_COMMON_PORT))
 	{
@@ -322,7 +423,38 @@ port_proc_cancel_client(client_t *c)
 	}
 	LIST_REMOVE(c, client_pid_entry);
 
-	_notify_lib_cancel_client(&global.notify_state, c);
+	/* Decrement registration count for this process */
+	proc_data_t *pdata = _nc_table_find_n(&g->notify_state.proc_table, c->cid.pid);
+	if (pdata) {
+		pdata->registration_count--;
+	}
+
+	_notify_lib_cancel_client(&g->notify_state, c);
+}
+
+// Production wrapper using global state
+static void
+port_proc_cancel_client(client_t *c)
+{
+	_port_proc_cancel_client(&global, c);
+}
+
+/**
+ * Cleanup all clients registered with a common port.
+ * Called when regenerating a common port (e.g., after exec()).
+ *
+ * This function iterates through common_port_data->clients and cancels each client.
+ * Clients are added to this list via client_port_entry (see _notify_internal_register_common_port).
+ */
+NOTIFY_TESTSTATIC void
+_cleanup_common_port_clients(struct global_s *g, port_data_t *common_port_data)
+{
+	client_t *c, *tmp;
+
+	// Clients are added via LIST_INSERT_HEAD(..., client_port_entry)
+	LIST_FOREACH_SAFE(c, &common_port_data->clients, client_port_entry, tmp) {
+		_port_proc_cancel_client(g, c);
+	}
 }
 
 static inline void
@@ -399,16 +531,12 @@ register_port(client_t *c, mach_port_t port)
 static void
 register_xpc_event(client_t *c, uint64_t event_token)
 {
-	event_data_t *edata = _nc_table_find_64(&global.notify_state.event_table, event_token);
+	event_data_t *edata = os_map_find(&global.notify_state.event_table, event_token);
 	if (edata != NULL) {
 		NOTIFY_INTERNAL_CRASH(event_token, "Event token is already registered");
 	}
 
-	edata = calloc(1, sizeof(event_data_t));
-	edata->client = c;
-	edata->event_token = event_token;
-
-	_nc_table_insert_64(&global.notify_state.event_table, &edata->event_token);
+	os_map_insert(&global.notify_state.event_table, event_token, c);
 
 	global.notify_state.stat_portproc_alloc++;
 }
@@ -416,15 +544,10 @@ register_xpc_event(client_t *c, uint64_t event_token)
 static client_t *
 cancel_xpc_event(uint64_t event_token)
 {
-	event_data_t *edata = _nc_table_find_64(&global.notify_state.event_table, event_token);
-	if (edata == NULL) {
+	client_t *client  = os_map_delete(&global.notify_state.event_table, event_token);
+	if (client == NULL) {
 		return NULL;
 	}
-
-	client_t *client = edata->client;
-
-	_nc_table_delete_64(&global.notify_state.event_table, event_token);
-	free(edata);
 
 	global.notify_state.stat_portproc_free++;
 
@@ -444,6 +567,30 @@ string_validate(caddr_t path, mach_msg_type_number_t pathCnt)
 	return NOTIFY_STATUS_OK;
 }
 
+/**
+ * Preflight checks for incoming MIG RPC calls from clients.
+ *
+ * This function serves multiple purposes:
+ * 1. Extracts credentials (uid, gid, pid) from the audit token
+ * 2. Computes the client ID (cid) from pid and token for quick lookup
+ * 3. IMPORTANT: Handles duplicate token cleanup after exec()
+ *
+ * About duplicate token handling:
+ * When a process exec()s, it may re-use the same token values in its new
+ * address space. The OLD client registration (from before exec) still exists
+ * in notifyd's tables with that token. This function detects and cancels the
+ * stale registration before the new registration proceeds.
+ *
+ * This is why most registration functions follow this pattern:
+ *   1. Call server_preflight() to get credentials AND clean up stale clients
+ *   2. Call _notify_lib_register_*() to create NEW client
+ *   3. Use the returned cid to look up the newly-created client
+ *
+ * - Parameters:
+ *   - token: Client-provided token (unique within a process)
+ *
+ * > Side effects: If a client with the same (pid, token) already exists, it is cancelled.
+ */
 static void
 server_preflight(audit_token_t audit, int token, uid_t *uid, gid_t *gid, pid_t *pid, uint64_t *cid)
 {
@@ -480,6 +627,48 @@ server_preflight(audit_token_t audit, int token, uid_t *uid, gid_t *gid, pid_t *
 	}
 }
 
+/*
+ * <rdar://130608569> Check entitlement for security-sensitive notification
+ *
+ * Enforces that for a special prefix namespace, the poster must have a
+ * corresponding entitlement. For example, for notification
+ * "com.apple.private.restrict-post.MobileSync.BackupAgent.RestoreStarted", the poster must
+ * have
+ * "com.apple.private.darwin-notification.restrict-post.MobileSync.BackupAgent.RestoreStarted" => true
+ */
+static bool check_access_to_post_restricted_name(const char *name, audit_token_t audit) {
+	char entitlement_key[ENTITLEMENT_MAXLEN+1] = APPLE_RESTRICT_ENTITLEMENT_PREFIX;
+	xpc_object_t entitlement_value;
+	bool result = false;
+
+	// Look for "com.apple.private.restrict-post.*"
+	if (strncmp(name, APPLE_RESTRICT_PREFIX, APPLE_RESTRICT_PREFIX_LEN) != 0) {
+		return true;
+	}
+	// Check "com.apple.private.darwin-notification.restrict-post.*"
+	if (strlcat(entitlement_key, name + APPLE_RESTRICT_PREFIX_LEN, 
+			sizeof(entitlement_key)) >= sizeof(entitlement_key)) {
+		log_message(ASL_LEVEL_ERR, 
+				"Post %s rejected: respective restricted notification entitlement would be too long\n", 
+				name);
+		return false;
+	}
+
+	entitlement_value = xpc_copy_entitlement_for_token(entitlement_key, &audit);
+	if (entitlement_value) {
+		result = xpc_bool_get_value(entitlement_value);
+		xpc_release(entitlement_value);
+	}
+	if (result == false) {
+		log_message(ASL_LEVEL_ERR, "Post %s rejected: missing entitlement\n", name);
+	}
+	return result;
+}
+
+static bool check_access_to_post_name(char *name, audit_token_t audit) {
+	return (sandbox_check_by_audit_token(audit, "darwin-notification-post", (enum sandbox_filter_type)SANDBOX_FILTER_NOTIFICATION, name) == 0);
+}
+
 kern_return_t __notify_server_post_3
 (
 	mach_port_t server,
@@ -507,6 +696,10 @@ kern_return_t __notify_server_post_3
 	if ((uid != 0) && claim_root_access && has_root_entitlement(audit))
 	{
 		uid = 0;
+	}
+
+	if (!check_access_to_post_restricted_name(n->name, audit)) {
+		return KERN_SUCCESS; // The poster does not have permission to post
 	}
 
 	status = _notify_lib_check_controlled_access(&global.notify_state, n->name, uid, gid, NOTIFY_ACCESS_WRITE);
@@ -556,6 +749,11 @@ kern_return_t __notify_server_post_2
 		return KERN_SUCCESS;
 	}
 
+	if (!check_access_to_post_restricted_name(name, audit)) {
+		*status = NOTIFY_STATUS_NOT_AUTHORIZED;
+		return KERN_SUCCESS; // The poster does not have permission to post
+	}
+
 	call_statistics.post++;
 	call_statistics.post_by_name_and_fetch_id++;
 	
@@ -603,9 +801,8 @@ kern_return_t __notify_server_post_4
 	return kstatus;
 }
 
-kern_return_t __notify_server_register_plain_2
+static uint32_t _notify_internal_register_plain_2
 (
-	mach_port_t server,
 	caddr_t name,
 	int token,
 	audit_token_t audit
@@ -628,7 +825,7 @@ kern_return_t __notify_server_register_plain_2
 	status = _notify_lib_register_plain(&global.notify_state, name, pid, token, -1, uid, gid, &nid);
 	if (status != NOTIFY_STATUS_OK)
 	{
-		return KERN_SUCCESS;
+		return status;
 	}
 
 	c = _nc_table_find_64(&global.notify_state.client_table, cid);
@@ -637,6 +834,18 @@ kern_return_t __notify_server_register_plain_2
 
 	register_proc(c, pid);
 
+	return NOTIFY_STATUS_OK;
+}
+
+kern_return_t __notify_server_register_plain_2
+(
+	mach_port_t server,
+	caddr_t name,
+	int token,
+	audit_token_t audit
+)
+{
+	(void)_notify_internal_register_plain_2(name, token, audit);
 	return KERN_SUCCESS;
 }
 
@@ -747,9 +956,8 @@ kern_return_t __notify_server_register_check_2
 	return KERN_SUCCESS;
 }
 
-kern_return_t __notify_server_register_signal_2
+static uint32_t _notify_internal_register_signal_2
 (
-	mach_port_t server,
 	caddr_t name,
 	int token,
 	int sig,
@@ -773,7 +981,7 @@ kern_return_t __notify_server_register_signal_2
 	status = _notify_lib_register_signal(&global.notify_state, name, pid, token, sig, uid, gid, &name_id);
 	if (status != NOTIFY_STATUS_OK)
 	{
-		return KERN_SUCCESS;
+		return status;
 	}
 
 	c = _nc_table_find_64(&global.notify_state.client_table, cid);
@@ -782,6 +990,19 @@ kern_return_t __notify_server_register_signal_2
 
 	register_proc(c, pid);
 
+	return NOTIFY_STATUS_OK;
+}
+
+kern_return_t __notify_server_register_signal_2
+(
+	mach_port_t server,
+	caddr_t name,
+	int token,
+	int sig,
+	audit_token_t audit
+)
+{
+	(void)_notify_internal_register_signal_2(name, token, sig, audit);
 	return KERN_SUCCESS;
 }
 
@@ -1169,15 +1390,15 @@ kern_return_t __notify_server_get_state_3
 	return KERN_SUCCESS;
 }
 
-kern_return_t __notify_server_set_state_3
+static inline kern_return_t _internal_notify_server_set_state_3
 (
-	mach_port_t server,
 	int token,
 	uint64_t state,
 	uint64_t *name_id,
 	int *status,
 	boolean_t claim_root_access,
-	audit_token_t audit
+	audit_token_t audit,
+	boolean_t filter_name
 )
 {
 	client_t *c;
@@ -1203,11 +1424,21 @@ kern_return_t __notify_server_set_state_3
 	}
 	else
 	{
-		assert(c->name_info != NULL);
-		*status = _notify_lib_set_state(&global.notify_state, c->name_info->name_id, state, uid, gid);
-		assert(*status == NOTIFY_STATUS_OK || *status == NOTIFY_STATUS_NOT_AUTHORIZED);
+		char *name = c->name_info->name;
+		if (!check_access_to_post_restricted_name(name, audit) ||
+			(os_unlikely(filter_name) && !check_access_to_post_name(name, audit)))
+		{
+			*status = NOTIFY_STATUS_NOT_AUTHORIZED;
+			*name_id = UINT64_MAX;
+		}
+		else
+		{
+			assert(c->name_info != NULL);
+			*status = _notify_lib_set_state(&global.notify_state, c->name_info->name_id, state, uid, gid);
+			assert(*status == NOTIFY_STATUS_OK || *status == NOTIFY_STATUS_NOT_AUTHORIZED);
 
-		*name_id = c->name_info->name_id; 
+			*name_id = c->name_info->name_id;
+		}
 	}
 
 	if (*name_id == UINT64_MAX) log_message(ASL_LEVEL_DEBUG, "__notify_server_set_state_3 %d %d %llu [uid %d%s gid %d]\n", pid, token, state, uid, root_entitlement ? " (entitlement)" : "", gid);
@@ -1216,16 +1447,30 @@ kern_return_t __notify_server_set_state_3
 	return KERN_SUCCESS;
 }
 
-kern_return_t __notify_server_set_state_2
+kern_return_t __notify_server_set_state_3
 (
-	mach_port_t server,
-	uint64_t name_id,
+	__unused mach_port_t server,
+	int token,
 	uint64_t state,
+	uint64_t *name_id,
+	int *status,
 	boolean_t claim_root_access,
 	audit_token_t audit
 )
 {
-	uint32_t status;
+	return _internal_notify_server_set_state_3(token, state, name_id, status, claim_root_access, audit, false);
+}
+
+static kern_return_t _internal_notify_server_set_state_2
+(
+	uint64_t name_id,
+	uint64_t state,
+	boolean_t claim_root_access,
+	audit_token_t audit,
+	boolean_t filter_name
+)
+{
+	uint32_t status = NOTIFY_STATUS_OK;
 	uid_t uid = (uid_t)-1;
 	gid_t gid = (gid_t)-1;
 	pid_t pid = (pid_t)-1;
@@ -1238,7 +1483,24 @@ kern_return_t __notify_server_set_state_2
 	bool root_entitlement = (uid != 0) && claim_root_access && has_root_entitlement(audit);
 	if (root_entitlement) uid = 0;
 
-    status = _notify_lib_set_state(&global.notify_state, name_id, state, uid, gid);
+	bool allow_set_state = true;
+
+	name_info_t *n = _nc_table_find_64(&global.notify_state.name_id_table, name_id);
+	if (!n) {
+		status = NOTIFY_STATUS_INVALID_NAME;
+		allow_set_state = false;
+	} else {
+		char *name = n->name;
+		if (!check_access_to_post_restricted_name(name, audit) ||
+			(os_unlikely(filter_name) && !check_access_to_post_name(name, audit))) {
+			status = NOTIFY_STATUS_NOT_AUTHORIZED;
+			allow_set_state = false;
+		}
+	}
+
+	if (os_likely(allow_set_state)) {
+		status = _notify_lib_set_state(&global.notify_state, name_id, state, uid, gid);
+	}
 
 	if(status == NOTIFY_STATUS_OK){
 		log_message(ASL_LEVEL_DEBUG, "__notify_server_set_state_2 %d %llu %llu [uid %d%s gid %d]\n", pid, name_id, state, uid, root_entitlement ? " (entitlement)" : "", gid);
@@ -1248,6 +1510,18 @@ kern_return_t __notify_server_set_state_2
 	       status == NOTIFY_STATUS_INVALID_NAME);
 
 	return KERN_SUCCESS;
+}
+
+kern_return_t __notify_server_set_state_2
+(
+	__unused mach_port_t server,
+	uint64_t name_id,
+	uint64_t state,
+	boolean_t claim_root_access,
+	audit_token_t audit
+)
+{
+	return _internal_notify_server_set_state_2(name_id, state, claim_root_access, audit, false);
 }
 
 kern_return_t __notify_server_monitor_file_2
@@ -1363,17 +1637,17 @@ kern_return_t __notify_server_regenerate
 		}
 		case NOTIFY_TYPE_PLAIN:
 		{
-			(void)__notify_server_register_plain_2(server, name, token, audit);
+			*status = _notify_internal_register_plain_2(name, token, audit);
 			break;
 		}
 		case NOTIFY_TYPE_SIGNAL:
 		{
-			(void)__notify_server_register_signal_2(server, name, token, sig, audit);
+			*status = _notify_internal_register_signal_2(name, token, sig, audit);
 			break;
 		}
 		case NOTIFY_TYPE_COMMON_PORT:
 		{
-			(void)__notify_server_register_common_port(server, name, token, audit);
+			*status = _notify_internal_register_common_port(name, token, audit);
 			break;
 		}
 		case NOTIFY_TYPE_PORT:
@@ -1394,7 +1668,9 @@ kern_return_t __notify_server_regenerate
 	c = _nc_table_find_64(&global.notify_state.client_table, cid);
 	if (c == NULL)
 	{
-		*status = NOTIFY_STATUS_CLIENT_NOT_FOUND;
+		if (*status == NOTIFY_STATUS_OK) {
+			*status = NOTIFY_STATUS_CLIENT_NOT_FOUND;
+		}
 	}
 	else
 	{
@@ -1596,10 +1872,7 @@ kern_return_t __notify_generate_common_port
 	// such as if the process calls exec.
 	if(pdata->common_port_data != NULL)
 	{
-		client_t *c, *tmp;
-		LIST_FOREACH_SAFE(c, &pdata->common_port_data->clients, client_pid_entry, tmp) {
-			port_proc_cancel_client(c);
-		}
+		_cleanup_common_port_clients(&global, pdata->common_port_data);
 		common_port_free(pdata->common_port_data);
 		pdata->common_port_data = NULL;
 	}
@@ -1622,6 +1895,87 @@ kern_return_t __notify_generate_common_port
 	return KERN_SUCCESS;
 }
 
+/// Core registration logic for common port clients.
+///
+/// Registers a client for a notification name and adds it to proc/port lists.
+///
+/// - Parameters:
+///   - proc: the proc_data (must have common_port_data set up)
+///
+/// - Returns: the created client, or NULL on failure (check `out_status` for reason)
+NOTIFY_TESTSTATIC client_t *
+_register_common_port_client(
+	notify_state_t *ns, proc_data_t *proc,
+	const char *name, pid_t pid, int token, uid_t uid, gid_t gid,
+	uint32_t *out_status
+) {
+	client_t *c;
+	uint64_t name_id;
+	uint32_t status;
+
+	status = _notify_lib_register_common_port(ns, name, pid, token, uid, gid, &name_id);
+	if (status != NOTIFY_STATUS_OK) {
+		if (out_status) *out_status = status;
+		return NULL;
+	}
+
+	uint64_t cid = make_client_id(pid, token);
+	c = _nc_table_find_64(&ns->client_table, cid);
+
+	// Add to proc's client list (via client_pid_entry)
+	proc_add_client(proc, c, pid);
+
+	// Add to common port's client list (via client_port_entry)
+	LIST_INSERT_HEAD(&proc->common_port_data->clients, c, client_port_entry);
+
+	if (out_status) {
+		*out_status = NOTIFY_STATUS_OK;
+	}
+
+	return c;
+}
+
+static uint32_t _notify_internal_register_common_port
+(
+	caddr_t name,
+	int token,
+	audit_token_t audit
+)
+{
+	client_t *c;
+	uint32_t status;
+	uid_t uid = (uid_t)-1;
+	gid_t gid = (gid_t)-1;
+	pid_t pid = (pid_t)-1;
+
+	server_preflight(audit, token, &uid, &gid, &pid, NULL);
+
+	call_statistics.reg++;
+	call_statistics.reg_common++;
+
+	log_message(ASL_LEVEL_DEBUG, "_notify_internal_register_common_port %s %d %d\n", name, pid, token);
+
+	notify_state_t *ns = &global.notify_state;
+
+	proc_data_t *proc = _nc_table_find_n(&ns->proc_table, pid);
+	if (!proc || !proc->common_port_data) {
+		// Client doesn't have a common port set up
+		log_message(ASL_LEVEL_DEBUG, "_notify_internal_register_common_port FAILED %s %d %d\n", name, pid, token);
+		return NOTIFY_STATUS_INVALID_PORT_INTERNAL;
+	}
+
+	c = _register_common_port_client(ns, proc, name, pid, token, uid, gid, &status);
+	if (c == NULL) {
+		return status;
+	}
+
+	if (!strncmp(name, SERVICE_PREFIX, SERVICE_PREFIX_LEN)) {
+		service_open(name, c, audit);
+	}
+
+	return NOTIFY_STATUS_OK;
+}
+
 kern_return_t __notify_server_register_common_port
 (
 	mach_port_t server,
@@ -1630,43 +1984,7 @@ kern_return_t __notify_server_register_common_port
 	audit_token_t audit
 )
 {
-	client_t *c;
-	uint64_t name_id, cid = 0;
-	uint32_t status;
-	uid_t uid = (uid_t)-1;
-	gid_t gid = (gid_t)-1;
-	pid_t pid = (pid_t)-1;
-
-	server_preflight(audit, token, &uid, &gid, &pid, &cid);
-
-	call_statistics.reg++;
-	call_statistics.reg_common++;
-
-	log_message(ASL_LEVEL_DEBUG, "__notify_server_register_common_port %s %d %d\n", name, pid, token);
-
-	notify_state_t *ns = &global.notify_state;
-
-	proc_data_t *proc = _nc_table_find_n(&ns->proc_table, pid);
-	if (!proc || !proc->common_port_data) {
-		// Client doesn't have a common port set up
-		log_message(ASL_LEVEL_DEBUG, "_notify_server_register_common_port FAILED %s %d %d\n", name, pid, token);
-		return KERN_SUCCESS;
-	}
-
-
-	status = _notify_lib_register_common_port(ns, name, pid, token, uid, gid, &name_id);
-	if (status != NOTIFY_STATUS_OK)
-	{
-		return KERN_SUCCESS;
-	}
-
-	c = _nc_table_find_64(&ns->client_table, cid);
-
-	if (!strncmp(name, SERVICE_PREFIX, SERVICE_PREFIX_LEN)) service_open(name, c, audit);
-
-	proc_add_client(proc, c, pid);
-	LIST_INSERT_HEAD(&proc->common_port_data->clients, c, client_port_entry);
-
+	(void)_notify_internal_register_common_port(name, token, audit);
 	return KERN_SUCCESS;
 }
 
@@ -1706,9 +2024,89 @@ kern_return_t __notify_server_register_mach_port_3
 	}
 	else
 	{
-		mach_port_destruct(mach_task_self(), port, -1, 0);
+		// The send right is removed by _notify_register_mach_port_helper
+		mach_port_destruct(mach_task_self(), port, 0, 0);
 	}
 
 	return KERN_SUCCESS;
 }
 
+kern_return_t __filtered_notify_server_checkin
+(
+	mach_port_t server,
+	uint32_t *version,
+	uint32_t *server_pid,
+	int *status,
+	audit_token_t audit
+)
+{
+	return __notify_server_checkin(server, version, server_pid, status, audit);
+}
+
+kern_return_t __filtered_notify_server_post
+(
+	mach_port_t server,
+	caddr_t name,
+	boolean_t claim_root_access,
+	audit_token_t audit
+)
+{
+	if (!check_access_to_post_name(name, audit)) {
+		return KERN_SUCCESS;
+	}
+	return __notify_server_post_4(server, name, claim_root_access, audit);
+}
+
+
+kern_return_t __filtered_notify_server_regenerate
+ (
+	 mach_port_t server,
+	 caddr_t name,
+	 int token,
+	 uint32_t reg_type,
+	 mach_port_t port,
+	 int sig,
+	 int prev_slot,
+	 uint64_t prev_state,
+	 uint64_t prev_time,
+	 caddr_t path,
+	 mach_msg_type_number_t pathCnt,
+	 int path_flags,
+	 int *new_slot,
+	 uint64_t *new_nid,
+	 int *status,
+	 audit_token_t audit
+ )
+{
+	if (!check_access_to_post_name(name, audit)) {
+		// If caller can't post name - don't honor set_state
+		return __notify_server_regenerate(server, name, token, reg_type, port, sig, prev_slot, 0, 0, path, pathCnt, path_flags, new_slot, new_nid, status, audit);
+	}
+	return __notify_server_regenerate(server, name, token, reg_type, port, sig, prev_slot, prev_state, prev_time, path, pathCnt, path_flags, new_slot, new_nid, status, audit);
+}
+
+kern_return_t __filtered_notify_server_set_state_3
+(
+	__unused mach_port_t server,
+	int token,
+	uint64_t state,
+	uint64_t *name_id,
+	int *status,
+	boolean_t claim_root_access,
+	audit_token_t audit
+)
+{
+	return _internal_notify_server_set_state_3(token, state, name_id, status, claim_root_access, audit, true);
+}
+
+kern_return_t __filtered_notify_server_set_state_2
+(
+	__unused mach_port_t server,
+	uint64_t name_id,
+	uint64_t state,
+	boolean_t claim_root_access,
+	audit_token_t audit
+)
+{
+	return _internal_notify_server_set_state_2(name_id, state, claim_root_access, audit, true);
+}

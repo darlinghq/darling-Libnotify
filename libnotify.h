@@ -42,6 +42,7 @@
 #include <dispatch/dispatch.h>
 #include <xpc/private.h>
 #endif
+#include <os/variant_private.h>
 
 #include <TargetConditionals.h>
 
@@ -103,6 +104,9 @@ extern const char *_notify_shm_id(void);
 #define NOTIFY_ACCESS_DEFAULT 0x00000333
 #define NOTIFY_ACCESS_USER_RW 0x00000003
 
+/* Per-process registration limit (rdar://167539905) */
+#define NOTIFY_MAX_REGISTRATIONS_PER_CLIENT 10000
+
 /* Filesystem Services */
 #define NOTIFY_SERVICE_FILE_STATUS_QUO 0x00
 #define NOTIFY_SERVICE_FILE_ADD        0x01
@@ -116,6 +120,7 @@ extern const char *_notify_shm_id(void);
 #define NOTIFY_CLIENT_STATE_SUSPENDED 0x00000020
 #define NOTIFY_CLIENT_STATE_PENDING   0x00000040
 #define NOTIFY_CLIENT_STATE_TIMEOUT   0x00000080
+#define NOTIFY_CLIENT_STATE_THROTTLED 0x00000100
 
 /* port_data_t::flags and proc_data_t::flags */
 #define PORT_PROC_FLAGS_NONE			0x00000000
@@ -162,9 +167,9 @@ typedef union client_delivery_u
 
 typedef struct client_s
 {
-	LIST_ENTRY(client_s) client_subscription_entry;
-	LIST_ENTRY(client_s) client_pid_entry;
-	LIST_ENTRY(client_s) client_port_entry;
+	LIST_ENTRY(client_s) client_subscription_entry; // name_info->subscriptions
+	LIST_ENTRY(client_s) client_pid_entry; // proc_data->clients
+	LIST_ENTRY(client_s) client_port_entry; // port_data->clients (incl. common_port)
 	name_info_t *name_info;
 	client_delivery_t deliver;
 	union client_id {
@@ -178,6 +183,7 @@ typedef struct client_s
 	uint16_t service_index;
 	uint8_t suspend_count;
 	uint8_t state_and_type;
+	bool simulated_crash;
 } client_t;
 
 typedef struct
@@ -196,6 +202,8 @@ typedef struct
 	uint32_t pid;
 	uint32_t flags;
 	port_data_t *common_port_data;
+	uint32_t registration_count;
+	bool registration_limit_exceeded;
 } proc_data_t;
 
 typedef struct
@@ -213,7 +221,7 @@ typedef struct
 	table_64_t client_table;
 	table_n_t port_table;
 	table_n_t proc_table;
-	table_64_t event_table;
+	os_map_64_t event_table;
 	name_info_t **controlled_name;
 #ifndef NOTIFY_CLIENT_NO_DISPATCH
 	xpc_event_publisher_t event_publisher;
@@ -263,5 +271,13 @@ uint32_t _notify_lib_check_controlled_access(notify_state_t *ns, char *name, uid
 
 uint64_t make_client_id(pid_t pid, int token);
 
+/* NOTE: Calls to _simulate_crash must be gated behind a check for internal builds. */
+__printflike(1, 2) void _simulate_crash(char *fmt, ...);
+
+#define simulate_crash(fmt, ...) \
+if(os_variant_has_internal_diagnostics("libnotify.simulate_crash")) \
+{ \
+	_simulate_crash(fmt, ##__VA_ARGS__); \
+}
 
 #endif /* _LIBNOTIFY_H_ */
