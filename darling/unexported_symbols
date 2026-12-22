@@ -1,0 +1,3 @@
+# libc collections, compiled in: their headers mark them OS_EXPORT
+_os_map_*
+_os_set_*

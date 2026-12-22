@@ -21,7 +21,6 @@ set(collections_sources
 	${CMAKE_SOURCE_DIR}/src/external/libc/collections/Source/collections_map.c
 	${CMAKE_SOURCE_DIR}/src/external/libc/collections/Source/collections_set.c
 )
-set_source_files_properties(${collections_sources} PROPERTIES COMPILE_FLAGS -fvisibility=hidden)
 
 if (DARLING_PPC)
 	# GCC, which compiles the ppc slice, has no Blocks, and the client of this version needs them: the ppc slice
@@ -56,6 +55,7 @@ set(notify_sources
 
 set(DYLIB_INSTALL_NAME "/usr/lib/system/libsystem_notify.dylib")
 add_circular(system_notify FAT PPC PPC_STRICT
+	LINK_FLAGS "-Wl,-unexported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/darling/unexported_symbols"
 	PPC_SOURCES ${notify_ppc_sources}
 	PPC_INCLUDE_DIRECTORIES ${notify_ppc_includes}
 	PPC_SIBLINGS system_c system_kernel platform system_malloc system_pthread system_dyld launch
