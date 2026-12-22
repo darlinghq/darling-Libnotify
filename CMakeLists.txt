@@ -12,7 +12,9 @@ set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -nostdlib")
 
 mig(notify_ipc.defs)
 # only for its header: notify_client.c includes it, notifyd does not serve the old message ids
+set(MIG_NO_XTRACE 1)
 mig(notify_old_ipc.defs)
+unset(MIG_NO_XTRACE)
 
 # os_map and os_set are in libsystem_collections on macOS, which Darling does not build: take libc's sources
 set(collections_sources
