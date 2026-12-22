@@ -1071,20 +1071,6 @@ _notify_lib_init_locked(notify_globals_t globals, uint32_t event)
 	/* We need to hold the global lock here otherwise "first" is racy */
 	/* But then we don't need dispatch_once -- clean this up in 39829810 */
 	os_unfair_lock_assert_owner(&globals->notify_lock);
-	
-	/* Look up the notifyd server port just once. */
-	kstatus = KERN_SUCCESS;
-#ifdef NOTIFY_CLIENT_NO_DISPATCH
-	/* the global lock is held, which is what dispatch_once is for in the other slices */
-	if (!MACH_PORT_VALID(globals->notify_server_port))
-	{
-		kstatus = bootstrap_look_up2(bootstrap_port, NOTIFY_SERVICE_NAME, &globals->notify_server_port, 0, BOOTSTRAP_PRIVILEGED_SERVER);
-	}
-#else
-	dispatch_once(&globals->notify_server_port_once, ^{
-		kstatus = bootstrap_look_up2(bootstrap_port, NOTIFY_SERVICE_NAME, &globals->notify_server_port, 0, BOOTSTRAP_PRIVILEGED_SERVER);
-	});
-#endif
 
 	globals->logging = _notify_lib_init_logging();
 
@@ -1120,9 +1106,17 @@ _notify_lib_init_locked(notify_globals_t globals, uint32_t event)
 
 	/* Look up the notifyd server port just once. */
 	kstatus = KERN_SUCCESS;
+#ifdef NOTIFY_CLIENT_NO_DISPATCH
+	/* the global lock is held, which is what dispatch_once is for in the other slices */
+	if (!MACH_PORT_VALID(globals->notify_server_port))
+	{
+		kstatus = bootstrap_look_up2(bootstrap_port, NOTIFY_SERVICE_NAME, &globals->notify_server_port, 0, BOOTSTRAP_PRIVILEGED_SERVER);
+	}
+#else
 	dispatch_once(&globals->notify_server_port_once, ^{
 		kstatus = bootstrap_look_up2(bootstrap_port, NOTIFY_SERVICE_NAME, &globals->notify_server_port, 0, BOOTSTRAP_PRIVILEGED_SERVER);
 	});
+#endif
 
 	if ((kstatus != KERN_SUCCESS) || !(MACH_PORT_VALID(globals->notify_server_port)))
 	{
