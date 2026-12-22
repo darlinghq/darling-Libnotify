@@ -2,7 +2,7 @@
 
 ## Upstream URL
 
-https://github.com/apple-oss-distributions/Libnotify/tree/Libnotify-279.40.4
+https://github.com/apple-oss-distributions/Libnotify/tree/Libnotify-348.120.4
 
 ## Updating Source
 

@@ -38,6 +38,7 @@ T_DECL(notify_benchmark_post,
 	"notify benchmark post",
 	T_META_EASYPERF(true),
 	T_META_EASYPERF_ARGS("-p notifyd"),
+    T_META_TAG_PERF,
 	T_META("owner", "Core Darwin Daemons & Tools"),
 	T_META("as_root", "false"))
 {
@@ -110,6 +111,7 @@ T_DECL(notify_benchmark_state,
        "notify benchmark state",
        T_META_EASYPERF(true),
        T_META_EASYPERF_ARGS("-p notifyd"),
+       T_META_TAG_PERF,
        T_META("owner", "Core Darwin Daemons & Tools"),
        T_META("as_root", "false"))
 {
@@ -187,6 +189,7 @@ T_DECL(notify_benchmark_check,
        "notify benchmark check",
        T_META_EASYPERF(true),
        T_META_EASYPERF_ARGS("-p notifyd"),
+       T_META_TAG_PERF,
        T_META("owner", "Core Darwin Daemons & Tools"),
        T_META("as_root", "false"))
 {
@@ -230,7 +233,6 @@ T_DECL(notify_benchmark_check,
 			for(k = 0; k < CHECK_WEIGHT; k++){
 				r = notify_check(t[i], &check);
 				bench_assert(r == 0);
-				bench_assert(check == 0);
 			}
 		}
 
@@ -240,7 +242,6 @@ T_DECL(notify_benchmark_check,
 			for(k = 0; k < CHECK_WEIGHT; k++){
 				r = notify_check(t[i], &check);
 				bench_assert(r == 0);
-				bench_assert(check == 0);
 			}
 		}
 
@@ -262,7 +263,6 @@ T_DECL(notify_benchmark_check,
 			for(k = 0; k < CHECK_WEIGHT; k++){
 				r = notify_check(t[i], &check);
 				bench_assert(r == 0);
-				bench_assert(check == 0);
 			}
 		}
 
@@ -287,6 +287,7 @@ T_DECL(notify_benchmark_dispatch,
        "notify benchmark dispatch",
        T_META_EASYPERF(true),
        T_META_EASYPERF_ARGS("-p notifyd"),
+       T_META_TAG_PERF,
        T_META("owner", "Core Darwin Daemons & Tools"),
        T_META("as_root", "false"))
 {
@@ -355,6 +356,7 @@ T_DECL(notify_benchmark_dispatch,
 	{
 		free(n[i]);
 	}
+	dispatch_release(disp_q);
 
 	T_PASS("Notify Benchmark Succeeded!");
 }

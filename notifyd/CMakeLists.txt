@@ -16,7 +16,14 @@ mig(notify.defs)
 
 include_directories(${CMAKE_CURRENT_BINARY_DIR})
 
+# libsystem_notify does not export its copy of these
+set(collections_sources
+	${CMAKE_SOURCE_DIR}/src/external/libc/collections/Source/collections_map.c
+	${CMAKE_SOURCE_DIR}/src/external/libc/collections/Source/collections_set.c
+)
+
 set(notifyd_sources
+	${collections_sources}
 	notifyd.c
 	notify_proc.c
 	pathwatch.c
