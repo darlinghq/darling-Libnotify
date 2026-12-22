@@ -1430,7 +1430,9 @@ main(int argc, const char *argv[])
 	xpc_event_publisher_set_error_handler(publisher, ^(int error) {
 		NOTIFY_INTERNAL_CRASH(error, "Event publisher error");
 	});
+#ifndef DARLING /* Darling's libxpc cannot throttle a publisher */
 	xpc_event_publisher_set_throttling(publisher, INFLIGHT_XPC_EVENT_HARD_LIMIT);
+#endif
 	xpc_event_publisher_activate(publisher);
 
 	/* Set up SIGUSR1 */

@@ -544,6 +544,7 @@ _internal_send(notify_state_t *ns, client_t *c,
 			xpc_release(payload);
 			if (rc != 0) {
 				if (rc == ENOBUFS) {
+#ifndef DARLING /* Darling's libxpc cannot name the subscriber of a token */
 					if (!c->simulated_crash) {
 						c->simulated_crash = true;
 
@@ -552,6 +553,7 @@ _internal_send(notify_state_t *ns, client_t *c,
 							simulate_crash("BUG IN CLIENT OF NOTIFYD: %s has not dequeued the last %d messages", service_name, INFLIGHT_XPC_EVENT_SOFT_LIMIT);
 						}
 					}
+#endif
 
 					c->state_and_type |= NOTIFY_CLIENT_STATE_THROTTLED;
 					return NOTIFY_STATUS_TOKEN_BACKPRESSURE;

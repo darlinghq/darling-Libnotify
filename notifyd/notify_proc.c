@@ -665,6 +665,11 @@ static bool check_access_to_post_restricted_name(const char *name, audit_token_t
 	return result;
 }
 
+#ifdef DARLING
+/* sandbox_check() does not look at the filter type, as nothing is enforced */
+#define SANDBOX_FILTER_NOTIFICATION SANDBOX_FILTER_NONE
+#endif
+
 static bool check_access_to_post_name(char *name, audit_token_t audit) {
 	return (sandbox_check_by_audit_token(audit, "darwin-notification-post", (enum sandbox_filter_type)SANDBOX_FILTER_NOTIFICATION, name) == 0);
 }

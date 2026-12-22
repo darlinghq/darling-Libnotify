@@ -121,8 +121,13 @@ if(os_unlikely(!_notification_introspection_is_exempt(name))) {\
 }
 
 #define LIBNOTIFY_LOGGING_ENVVAR "DarwinNotificationLogging"
+#ifdef DARLING
+/* nothing in Darling implements _os_log_simple */
+#define __notify_log(fmt, lvl, ...) ((void)0)
+#else
 #define __notify_log(fmt, lvl, ...) \
 os_log_simple_with_subsystem(OS_LOG_SIMPLE_TYPE_ ## lvl, "com.apple.libnotify", fmt, ##__VA_ARGS__)
+#endif
 
 #define _notify_log_debug(fmt, ...) __notify_log(fmt, DEBUG, ##__VA_ARGS__)
 #define _notify_log(fmt, ...) __notify_log(fmt, DEFAULT, ##__VA_ARGS__)
