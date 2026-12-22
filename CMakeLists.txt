@@ -62,6 +62,8 @@ add_circular(system_notify FAT PPC PPC_STRICT
 	PPC_OPTIONS -I${CMAKE_CURRENT_SOURCE_DIR} -I${CMAKE_CURRENT_BINARY_DIR}
 	SOURCES
 		${notify_sources}
+	SIBLINGS
+		system_darwin
 	DEPENDENCIES
 		system_c
 		system_kernel
